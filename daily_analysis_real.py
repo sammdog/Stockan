@@ -9,6 +9,7 @@ import numpy as np
 import requests
 from datetime import datetime, date, timedelta, timezone
 from pathlib import Path
+from time import sleep
 from lightgbm import LGBMRegressor
 import warnings
 import xml.etree.ElementTree as ET
@@ -33,122 +34,77 @@ def save_debug_data(data, filename):
         json.dump(data, f, indent=2, default=str)
     debug_print(f"Сохранены отладочные данные в {filename}")
 
-import socket
-
 MOEX_CA_BUNDLE = Path(__file__).resolve().parent / "certs" / "moex-ca.pem"
+MOEX_SESSION = requests.Session()
+MOEX_RETRY_DELAYS = (2, 5)
+MOEX_RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 
 
-def moex_get(url, **kwargs):
-    return requests.get(url, verify=str(MOEX_CA_BUNDLE), **kwargs)
-
-
-def check_moex_connectivity():
-    """Проверяет, доступен ли MOEX ISS API."""
-    test_url = "https://iss.moex.com/iss/engines/stock/markets/shares/securities/SBER/candles.json?from=2024-01-01&till=2024-01-04&interval=24"
-    try:
-        r = moex_get(test_url, timeout=10, headers={'User-Agent': 'Mozilla/5.0'})
-        if r.status_code == 200:
-            return True
-    except Exception as e:
-        print(f"❌ MOEX API недоступен: {e}")
-        return False
-    return False
-
-
-
-# ========== ФУНКЦИИ ДЛЯ ЗАГРУЗКИ ДАННЫХ MOEX новая от 02.11.2026 ==========
-def fetch_shares_data_colab(ticker, start_date, end_date, is_index=False):
-    """
-    Загружает данные MOEX с помощью постраничной загрузки (пагинации),
-    чтобы обойти ограничения API на размер ответа.
-    """
-    debug_print(f"  📥 Загрузка {ticker} (метод Colab с пагинацией)...")
-    
-    if is_index:
-        base_url = "https://iss.moex.com/iss/engines/stock/markets/index/securities"
-    else:
-        base_url = "https://iss.moex.com/iss/engines/stock/markets/shares/securities"
-    
-    all_data = []
-    start_row = 0
-    limit_rows = 500  # Оптимальный размер страницы, чтобы не превышать лимиты
-    
-    while True:
-        # Формируем URL с параметрами начала и лимита строк
-        url = f"{base_url}/{ticker}/candles.json?from={start_date}&till={end_date}&interval=24&start={start_row}&limit={limit_rows}"
-        debug_print(f"    🔄 Запрос строк {start_row} - {start_row + limit_rows}...")
-        
+def moex_get(url, *, timeout=30, **kwargs):
+    """Retry transient ISS failures and surface the original request error."""
+    for attempt in range(len(MOEX_RETRY_DELAYS) + 1):
         try:
-            response = moex_get(url, timeout=30)
-            if response.status_code == 200:
-                data = response.json()
-                
-                # Проверяем наличие данных в ответе
-                if 'candles' in data and 'data' in data['candles'] and data['candles']['data']:
-                    part_data = [{k: r[i] for i, k in enumerate(data['candles']['columns'])} 
-                                 for r in data['candles']['data']]
-                    df_part = pd.DataFrame(part_data)
-                    all_data.append(df_part)
-                    debug_print(f"      ✅ Получено {len(df_part)} строк")
-                    
-                    # Если вернулось строк меньше лимита, значит, это была последняя страница
-                    if len(df_part) < limit_rows:
-                        debug_print(f"    🏁 Достигнут конец данных для {ticker}.")
-                        break
-                    
-                    # Увеличиваем счетчик для следующей страницы
-                    start_row += limit_rows
-                else:
-                    debug_print(f"    🏁 Нет данных на странице {start_row}. Завершаю.")
-                    break
-            else:
-                debug_print(f"    ❌ Ошибка HTTP {response.status_code} на странице {start_row}")
-                break
-                
-        except Exception as e:
-            debug_print(f"    ❌ Ошибка запроса на странице {start_row}: {e}")
+            response = MOEX_SESSION.get(
+                url, verify=str(MOEX_CA_BUNDLE), timeout=(min(10, timeout), timeout), **kwargs
+            )
+            response.raise_for_status()
+            return response
+        except requests.exceptions.SSLError:
+            raise
+        except (requests.Timeout, requests.ConnectionError, requests.HTTPError) as exc:
+            if isinstance(exc, requests.HTTPError) and exc.response.status_code not in MOEX_RETRY_STATUSES:
+                raise
+            if attempt == len(MOEX_RETRY_DELAYS):
+                raise
+            delay = MOEX_RETRY_DELAYS[attempt]
+            if isinstance(exc, requests.HTTPError) and exc.response.status_code in {429, 503}:
+                retry_after = exc.response.headers.get("Retry-After", "")
+                if retry_after.isascii() and retry_after.isdigit():
+                    seconds = int(retry_after)
+                    if seconds > 30:
+                        raise
+                    delay = max(delay, seconds)
+            debug_print(f"MOEX ISS request failed ({exc}); retrying in {delay}s")
+            sleep(delay)
+
+
+def fetch_shares_data_colab(ticker, start_date, end_date, is_index=False):
+    """Load every page of daily share or index candles."""
+    market = "index" if is_index else "shares"
+    url = f"https://iss.moex.com/iss/engines/stock/markets/{market}/securities/{ticker}/candles.json"
+    pages = []
+    limit = 500
+    start_row = 0
+    while True:
+        response = moex_get(url, params={
+            "from": start_date, "till": end_date, "interval": 24, "start": start_row, "limit": limit,
+        })
+        candles = response.json()["candles"]
+        rows = candles["data"]
+        if not rows:
             break
-    
-    # Объединяем все загруженные части
-    if all_data:
-        result = pd.concat(all_data, ignore_index=True)
-        # Удаляем дубликаты по дате (на случай стыковки страниц)
-        result['begin'] = pd.to_datetime(result['begin'])
-        result = result.sort_values('begin').drop_duplicates('begin')
-        debug_print(f"  📊 Итого по {ticker}: {len(result)} строк, последняя дата: {result['begin'].max().date() if not result.empty else 'нет'}")
-        return result
-    else:
-        debug_print(f"  ❌ Нет данных по {ticker}")
+        pages.append(pd.DataFrame(rows, columns=candles["columns"]))
+        if len(rows) < limit:
+            break
+        start_row += len(rows)
+
+    if not pages:
         return pd.DataFrame()
+    result = pd.concat(pages, ignore_index=True)
+    result["begin"] = pd.to_datetime(result["begin"])
+    return result.sort_values("begin").drop_duplicates("begin")
+
 
 def fetch_futures_data_colab(ticker, start_date, end_date):
-    """
-    Загружает данные фьючерсов одним запросом как в Google Colab
-    """
-    debug_print(f"  📥 Загрузка фьючерса {ticker} (метод Colab)...")
-    
-    url = f"https://iss.moex.com/iss/engines/futures/markets/forts/securities/{ticker}/candles.json?from={start_date}&till={end_date}&interval=24"
-    
-    try:
-        response = moex_get(url, timeout=30)
-        if response.status_code == 200:
-            data = response.json()
-            if 'candles' in data and 'data' in data['candles'] and data['candles']['data']:
-                part_data = [{k: r[i] for i, k in enumerate(data['candles']['columns'])} 
-                           for r in data['candles']['data']]
-                df = pd.DataFrame(part_data)
-                df['begin'] = pd.to_datetime(df['begin'])
-                df = df.sort_values('begin').drop_duplicates('begin')
-                debug_print(f"  📊 Итого по {ticker}: {len(df)} строк, от {df['begin'].min().date() if not df.empty else 'нет'} до {df['begin'].max().date() if not df.empty else 'нет'}")
-                return df
-            else:
-                debug_print(f"  ⚠️ Нет данных по фьючерсу {ticker}")
-        else:
-            debug_print(f"  ⚠️ Ошибка https {response.status_code} для {ticker}")
-    except Exception as e:
-        debug_print(f"  ❌ Ошибка запроса {ticker}: {e}")
-    
-    return pd.DataFrame()
+    url = f"https://iss.moex.com/iss/engines/futures/markets/forts/securities/{ticker}/candles.json"
+    response = moex_get(url, params={"from": start_date, "till": end_date, "interval": 24})
+    candles = response.json()["candles"]
+    if not candles["data"]:
+        return pd.DataFrame()
+    result = pd.DataFrame(candles["data"], columns=candles["columns"])
+    result["begin"] = pd.to_datetime(result["begin"])
+    return result.sort_values("begin").drop_duplicates("begin")
+
 
 # ========== ФУНКЦИЯ ДОБАВЛЕНИЯ КАПИТАЛИЗАЦИЙ ==========
 def add_cap_columns(df, cap_dict):
@@ -273,9 +229,6 @@ def main_pipeline(forecast_days=14):
     Точная копия логики Google Colab
     """
     debug_print(f"🚀 Начинаю полный анализ (метод Google Colab)...")
-    # В самом начале main() или main_pipeline() добавить:
-    if not check_moex_connectivity():
-        raise SystemExit("Критическая ошибка: не удаётся подключиться к MOEX ISS API. Работа остановлена.")
     # === КОНФИГУРАЦИЯ КАПИТАЛИЗАЦИЙ ===
     cap = {
         'IMOEX2': {
