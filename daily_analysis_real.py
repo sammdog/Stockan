@@ -14,6 +14,7 @@ from lightgbm import LGBMRegressor
 import warnings
 import xml.etree.ElementTree as ET
 from io import StringIO
+from tools.moex_candles import load_candles
 from tools.trade_plan import MAX_CANDIDATES, MIN_EDGE, board_details, expected_returns, median_forecasts, recommendations
 
 # ========== КОНФИГУРАЦИЯ И ПРЕДУПРЕЖДЕНИЯ ==========
@@ -36,7 +37,7 @@ def save_debug_data(data, filename):
 
 MOEX_CA_BUNDLE = Path(__file__).resolve().parent / "certs" / "moex-ca.pem"
 MOEX_SESSION = requests.Session()
-MOEX_RETRY_DELAYS = (2, 5)
+MOEX_RETRY_DELAYS = (2, 8, 20)
 MOEX_RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 
 
@@ -72,38 +73,13 @@ def fetch_shares_data_colab(ticker, start_date, end_date, is_index=False):
     """Load every page of daily share or index candles."""
     market = "index" if is_index else "shares"
     url = f"https://iss.moex.com/iss/engines/stock/markets/{market}/securities/{ticker}/candles.json"
-    pages = []
-    limit = 500
-    start_row = 0
-    while True:
-        response = moex_get(url, params={
-            "from": start_date, "till": end_date, "interval": 24, "start": start_row, "limit": limit,
-        })
-        candles = response.json()["candles"]
-        rows = candles["data"]
-        if not rows:
-            break
-        pages.append(pd.DataFrame(rows, columns=candles["columns"]))
-        if len(rows) < limit:
-            break
-        start_row += len(rows)
-
-    if not pages:
-        return pd.DataFrame()
-    result = pd.concat(pages, ignore_index=True)
-    result["begin"] = pd.to_datetime(result["begin"])
-    return result.sort_values("begin").drop_duplicates("begin")
+    return load_candles(moex_get, url, start_date, end_date, paginate=True)
 
 
 def fetch_futures_data_colab(ticker, start_date, end_date):
     url = f"https://iss.moex.com/iss/engines/futures/markets/forts/securities/{ticker}/candles.json"
-    response = moex_get(url, params={"from": start_date, "till": end_date, "interval": 24})
-    candles = response.json()["candles"]
-    if not candles["data"]:
-        return pd.DataFrame()
-    result = pd.DataFrame(candles["data"], columns=candles["columns"])
-    result["begin"] = pd.to_datetime(result["begin"])
-    return result.sort_values("begin").drop_duplicates("begin")
+    archived = date.fromisoformat(end_date) < datetime.now(timezone(timedelta(hours=3))).date() - timedelta(days=7)
+    return load_candles(moex_get, url, start_date, end_date, paginate=False, archive=archived)
 
 
 # ========== ФУНКЦИЯ ДОБАВЛЕНИЯ КАПИТАЛИЗАЦИЙ ==========
