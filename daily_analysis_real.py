@@ -9,12 +9,13 @@ import numpy as np
 import requests
 from datetime import datetime, date, timedelta, timezone
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from time import sleep
 from lightgbm import LGBMRegressor
 import warnings
 import xml.etree.ElementTree as ET
 from io import StringIO
-from tools.moex_candles import load_candles
+from tools.moex_candles import is_transient_moex_error, load_candles
 from tools.trade_plan import MAX_CANDIDATES, MIN_EDGE, board_details, expected_returns, median_forecasts, recommendations
 
 # ========== КОНФИГУРАЦИЯ И ПРЕДУПРЕЖДЕНИЯ ==========
@@ -38,7 +39,6 @@ def save_debug_data(data, filename):
 MOEX_CA_BUNDLE = Path(__file__).resolve().parent / "certs" / "moex-ca.pem"
 MOEX_SESSION = requests.Session()
 MOEX_RETRY_DELAYS = (2, 8, 20)
-MOEX_RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 
 
 def moex_get(url, *, timeout=30, **kwargs):
@@ -50,12 +50,8 @@ def moex_get(url, *, timeout=30, **kwargs):
             )
             response.raise_for_status()
             return response
-        except requests.exceptions.SSLError:
-            raise
-        except (requests.Timeout, requests.ConnectionError, requests.HTTPError) as exc:
-            if isinstance(exc, requests.HTTPError) and exc.response.status_code not in MOEX_RETRY_STATUSES:
-                raise
-            if attempt == len(MOEX_RETRY_DELAYS):
+        except requests.RequestException as exc:
+            if not is_transient_moex_error(exc) or attempt == len(MOEX_RETRY_DELAYS):
                 raise
             delay = MOEX_RETRY_DELAYS[attempt]
             if isinstance(exc, requests.HTTPError) and exc.response.status_code in {429, 503}:
@@ -76,10 +72,56 @@ def fetch_shares_data_colab(ticker, start_date, end_date, is_index=False):
     return load_candles(moex_get, url, start_date, end_date, paginate=True)
 
 
-def fetch_futures_data_colab(ticker, start_date, end_date):
+def fetch_futures_data_colab(ticker, start_date, end_date, *, allow_recent_cache=False):
     url = f"https://iss.moex.com/iss/engines/futures/markets/forts/securities/{ticker}/candles.json"
     archived = date.fromisoformat(end_date) < datetime.now(timezone(timedelta(hours=3))).date() - timedelta(days=7)
-    return load_candles(moex_get, url, start_date, end_date, paginate=False, archive=archived)
+
+    def log_refresh_failure(exc):
+        debug_print(f"Brent {ticker}: refresh failed, using available cached history ({exc})")
+
+    return load_candles(
+        moex_get, url, start_date, end_date, paginate=False, archive=archived,
+        on_refresh_failure=log_refresh_failure if allow_recent_cache else None,
+    )
+
+
+def load_trade_metadata(eligible, universe, today, cache_path=Path(".moex-candles/tqbr-v1.json")):
+    if not eligible:
+        return {}, None
+    try:
+        metadata = board_details(moex_get, universe)
+    except requests.RequestException as exc:
+        if not is_transient_moex_error(exc):
+            raise
+        debug_print(f"TQBR metadata refresh failed ({exc})")
+        try:
+            snapshot = json.loads(cache_path.read_text(encoding="utf-8"))
+            fetched_on = date.fromisoformat(snapshot["date"])
+            metadata = snapshot["details"]
+            if not isinstance(metadata, dict) or not timedelta() <= today - fetched_on <= timedelta(days=3):
+                raise ValueError("invalid or expired TQBR metadata cache")
+        except (OSError, ValueError, KeyError, TypeError) as cache_error:
+            debug_print(f"TQBR metadata cache unavailable ({cache_error})")
+            return {}, None
+        debug_print(f"Using cached TQBR metadata from {fetched_on}")
+    else:
+        fetched_on = today
+        if metadata:
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                with NamedTemporaryFile(dir=cache_path.parent, delete=False) as file:
+                    pending = Path(file.name)
+                try:
+                    pending.write_text(
+                        json.dumps({"date": today.isoformat(), "details": metadata}), encoding="utf-8"
+                    )
+                    pending.replace(cache_path)
+                finally:
+                    pending.unlink(missing_ok=True)
+            except OSError as exc:
+                debug_print(f"Could not save TQBR metadata cache ({exc})")
+    selected = {ticker: metadata[ticker] for ticker in eligible & metadata.keys()}
+    return selected, fetched_on if selected else None
 
 
 # ========== ФУНКЦИЯ ДОБАВЛЕНИЯ КАПИТАЛИЗАЦИЙ ==========
@@ -177,7 +219,10 @@ def fetch_brent_data_colab(start_date, end_date):
 
     parts = []
     for ticker, lower, upper in windows:
-        frame = fetch_futures_data_colab(ticker, lower.isoformat(), upper.isoformat())
+        frame = fetch_futures_data_colab(
+            ticker, lower.isoformat(), upper.isoformat(),
+            allow_recent_cache=upper == end and lower >= BRENT_ROLL_START,
+        )
         if not frame.empty:
             dates = frame["begin"].dt.date
             frame = frame.loc[dates.between(lower, upper), ["begin", "close"]]
@@ -407,8 +452,8 @@ def main_pipeline(forecast_days=14):
     bre = fetch_brent_data_colab(startpars, completed_through.isoformat())
     
     earliest_input_date = today - timedelta(days=MAX_INPUT_AGE_DAYS)
-    if bre.empty or bre["begin"].max().date() < earliest_input_date:
-        last_brent = bre["begin"].max()
+    last_brent = bre["begin"].max()
+    if bre.empty or last_brent.date() < earliest_input_date:
         raise RuntimeError(f"Brent data is stale: last candle {last_brent}, expected {earliest_input_date} or later")
 
     # ========== ЗАГРУЗКА И ОБНОВЛЕНИЕ USD ДАННЫХ (ТОЧНО КАК В GOOGLE COLAB) ==========
@@ -500,6 +545,11 @@ def main_pipeline(forecast_days=14):
         "Свежая сессия акций ещё не совпадает с датами всех источников."
         if signal_date < latest_stock_date else None
     )
+    if last_brent < latest_stock_date:
+        trade_plan_block = (
+            f"Brent отстаёт от акций. Последняя свеча Brent — {last_brent.date()}, "
+            f"свеча акций — {latest_stock_date.date()}. Расчёт заявок приостановлен."
+        )
     ranking = sorted(median_forecasts(frames, signal_date, forecast_days), key=lambda row: (-row[1], row[0]))
     if not ranking:
         raise RuntimeError(f"No median forecasts for the latest completed session {signal_date.date()}")
@@ -508,7 +558,9 @@ def main_pipeline(forecast_days=14):
         raise RuntimeError("No historical order return estimates")
     eligible = ({ticker for ticker, _, _ in ranking[:MAX_CANDIDATES]
                  if edge.get(ticker, -np.inf) >= MIN_EDGE} if not trade_plan_block else set())
-    metadata = board_details(moex_get, eligible)
+    metadata, metadata_date = load_trade_metadata(eligible, order_candles.keys(), today)
+    if eligible and not metadata:
+        trade_plan_block = "Нет актуальных данных о лотах MOEX. Расчёт заявок временно недоступен."
     if eligible - metadata.keys():
         debug_print(f"Missing TQBR lot metadata: {', '.join(sorted(eligible - metadata.keys()))}")
     candidates = recommendations(ranking, edge, metadata)
@@ -518,6 +570,7 @@ def main_pipeline(forecast_days=14):
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "strategy": "median_ev_025_tp3",
         "signal_date": signal_date.date().isoformat(),
+        "brent_data_date": last_brent.date().isoformat(),
         "predictions": predictions,
         "prediction_inputs": {
             ticker: {"data_date": signal_date.date().isoformat(), "reference_close": reference}
@@ -528,6 +581,7 @@ def main_pipeline(forecast_days=14):
         "high_potential": {ticker: score for ticker, score in predictions.items() if score >= 9.5},
         "trade_candidates": candidates,
         "trade_plan_block": trade_plan_block,
+        "trade_metadata_date": metadata_date.isoformat() if metadata_date else None,
         "missing_trade_metadata": sorted(eligible - metadata.keys()),
         "trade_fee_bps": 5,
     }

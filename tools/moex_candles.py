@@ -8,9 +8,22 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import pandas as pd
+import requests
+
+MOEX_RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 
 
-def load_candles(get, url, start, end, *, paginate, archive=False, cache_dir=Path(".moex-candles")):
+def is_transient_moex_error(exc):
+    if isinstance(exc, requests.HTTPError):
+        return exc.response is not None and exc.response.status_code in MOEX_RETRY_STATUSES
+    return isinstance(exc, (requests.Timeout, requests.ConnectionError)) and not isinstance(
+        exc, requests.exceptions.SSLError
+    )
+
+
+def load_candles(
+    get, url, start, end, *, paginate, archive=False, on_refresh_failure=None, cache_dir=Path(".moex-candles")
+):
     start_day, end_day = date.fromisoformat(start), date.fromisoformat(end)
     key = hashlib.sha256(f"{url}\n{start}".encode()).hexdigest()
     path = cache_dir / f"{key}.json.gz"
@@ -42,7 +55,17 @@ def load_candles(get, url, start, end, *, paginate, archive=False, cache_dir=Pat
         params = {"from": start_day.isoformat(), "till": end, "interval": 24}
         if paginate:
             params.update(start=offset, limit=500)
-        block = get(url, params=params).json()["candles"]
+        try:
+            response = get(url, params=params)
+        except requests.RequestException as exc:
+            if on_refresh_failure is None or not is_transient_moex_error(exc):
+                raise
+            # Discard all pages from the failed refresh and keep the last complete snapshot.
+            on_refresh_failure(exc)
+            if cached.empty:
+                return cached
+            return cached.loc[cached["begin"].dt.date <= end_day].copy()
+        block = response.json()["candles"]
         rows = block["data"]
         if not rows:
             break
