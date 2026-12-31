@@ -65,11 +65,58 @@ def moex_get(url, *, timeout=30, **kwargs):
             sleep(delay)
 
 
-def fetch_shares_data_colab(ticker, start_date, end_date, is_index=False):
+def fetch_shares_data_colab(ticker, start_date, end_date, is_index=False, *, on_refresh_failure=None):
     """Load every page of daily share or index candles."""
     market = "index" if is_index else "shares"
     url = f"https://iss.moex.com/iss/engines/stock/markets/{market}/securities/{ticker}/candles.json"
-    return load_candles(moex_get, url, start_date, end_date, paginate=True)
+    return load_candles(
+        moex_get, url, start_date, end_date, paginate=True,
+        on_refresh_failure=on_refresh_failure,
+    )
+
+
+class RunShareCandles:
+    """Reuse a single snapshot per security and record unverified refreshes."""
+
+    def __init__(self, start, end, earliest_date):
+        self.start = start
+        self.end = end
+        self.earliest_date = earliest_date
+        self._frames = {}
+        self.failed_sources = set()
+
+    def load(self, ticker, is_index=False):
+        source = f"{'index' if is_index else 'shares'}:{ticker}"
+        if source not in self._frames:
+            failures = []
+
+            def on_failure(exc):
+                failures.append(exc)
+                debug_print(f"{source}: refresh failed ({exc})")
+
+            frame = fetch_shares_data_colab(
+                ticker, self.start, self.end, is_index=is_index,
+                on_refresh_failure=on_failure,
+            )
+            if failures:
+                # A missing or expired cache is not a usable replacement for the input.
+                if frame.empty or frame['begin'].max().date() < self.earliest_date:
+                    debug_print(f"{source}: no sufficiently recent cached candles; aborting")
+                    raise failures[-1]
+                self.failed_sources.add(source)
+                debug_print(f"{source}: using cached candles through {frame['begin'].max().date()}")
+            self._frames[source] = frame
+        # Index and stock processing both transform frames; isolate their copies.
+        return self._frames[source].copy()
+
+    def block_reason(self):
+        if not self.failed_sources:
+            return None
+        return (
+            "Не удалось проверить свежесть свечей MOEX: "
+            + ", ".join(sorted(self.failed_sources))
+            + ". Использован кэш. Расчёт заявок приостановлен."
+        )
 
 
 def fetch_futures_data_colab(ticker, start_date, end_date, *, allow_recent_cache=False):
@@ -342,6 +389,8 @@ def main_pipeline(forecast_days=14):
     startpars = '2023-05-29'
     today = datetime.now(timezone(timedelta(hours=3))).date()
     completed_through = today - timedelta(days=1)
+    earliest_input_date = today - timedelta(days=MAX_INPUT_AGE_DAYS)
+    stock_candles = RunShareCandles(startpars, completed_through.isoformat(), earliest_input_date)
     
     debug_print(f"📅 Сегодня: {today}")
     debug_print(f"📅 Стартовая дата для данных: {startpars}")
@@ -358,7 +407,7 @@ def main_pipeline(forecast_days=14):
         
         # Загружаем данные по всем акциям сектора (точно как в Colab)
         for ticker in tickers:
-            df = fetch_shares_data_colab(ticker, startpars, completed_through.isoformat(), is_index=False)
+            df = stock_candles.load(ticker)
             if not df.empty:
                 df = df[['begin', 'close', 'volume', 'value']].rename(
                     columns={'close': ticker, 'volume': f'vol{ticker}', 'value': f'val{ticker}'}
@@ -388,7 +437,7 @@ def main_pipeline(forecast_days=14):
         ccomb = combined_frame.copy()
         
         # Загружаем реальный индекс сектора (точно как в Colab)
-        sec_real = fetch_shares_data_colab(sector, startpars, completed_through.isoformat(), is_index=True)
+        sec_real = stock_candles.load(sector, is_index=True)
         if sec_real.empty:
             debug_print(f"  ⚠️ Нет данных по реальному индексу {sector}")
             # Создаем пустой индекс
@@ -451,7 +500,6 @@ def main_pipeline(forecast_days=14):
     # ========== ЗАГРУЗКА ДАННЫХ BRENT (ТОЧНО КАК В GOOGLE COLAB) ==========
     bre = fetch_brent_data_colab(startpars, completed_through.isoformat())
     
-    earliest_input_date = today - timedelta(days=MAX_INPUT_AGE_DAYS)
     last_brent = bre["begin"].max()
     if bre.empty or last_brent.date() < earliest_input_date:
         raise RuntimeError(f"Brent data is stale: last candle {last_brent}, expected {earliest_input_date} or later")
@@ -468,7 +516,7 @@ def main_pipeline(forecast_days=14):
     for sector, tickers in sectors.items():
         sector_data = {}
         for ticker in tickers:
-            df = fetch_shares_data_colab(ticker, startpars, completed_through.isoformat(), is_index=False)
+            df = stock_candles.load(ticker)
             if df.empty:
                 debug_print(f"  ⚠️ Пропускаю {ticker} - нет данных")
                 continue
@@ -550,6 +598,9 @@ def main_pipeline(forecast_days=14):
             f"Brent отстаёт от акций. Последняя свеча Brent — {last_brent.date()}, "
             f"свеча акций — {latest_stock_date.date()}. Расчёт заявок приостановлен."
         )
+    refresh_block = stock_candles.block_reason()
+    if refresh_block:
+        trade_plan_block = " ".join(filter(None, (trade_plan_block, refresh_block)))
     ranking = sorted(median_forecasts(frames, signal_date, forecast_days), key=lambda row: (-row[1], row[0]))
     if not ranking:
         raise RuntimeError(f"No median forecasts for the latest completed session {signal_date.date()}")
@@ -563,7 +614,7 @@ def main_pipeline(forecast_days=14):
         trade_plan_block = "Нет актуальных данных о лотах MOEX. Расчёт заявок временно недоступен."
     if eligible - metadata.keys():
         debug_print(f"Missing TQBR lot metadata: {', '.join(sorted(eligible - metadata.keys()))}")
-    candidates = recommendations(ranking, edge, metadata)
+    candidates = [] if trade_plan_block else recommendations(ranking, edge, metadata)
     predictions = {ticker: score for ticker, score, _ in ranking}
     results_data = {
         "date": today.isoformat(),
@@ -581,6 +632,7 @@ def main_pipeline(forecast_days=14):
         "high_potential": {ticker: score for ticker, score in predictions.items() if score >= 9.5},
         "trade_candidates": candidates,
         "trade_plan_block": trade_plan_block,
+        "stock_refresh_failures": sorted(stock_candles.failed_sources),
         "trade_metadata_date": metadata_date.isoformat() if metadata_date else None,
         "missing_trade_metadata": sorted(eligible - metadata.keys()),
         "trade_fee_bps": 5,
