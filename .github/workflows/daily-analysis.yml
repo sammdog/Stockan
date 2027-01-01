@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       validate_only:
-        description: Run analysis and archive results without updating Google Drive
+        description: Run analysis and archive results without publishing to Drive or Pages
         type: boolean
         default: false
   
@@ -25,6 +25,8 @@ jobs:
   analyze:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      report_ready: ${{ steps.archive_forecast.outcome }}
     
     steps:
     - name: 📥 Checkout code
@@ -80,6 +82,7 @@ jobs:
         python daily_analysis_real.py
     
     - name: Archive forecast for backtesting
+      id: archive_forecast
       uses: actions/upload-artifact@v4
       with:
         name: stockan-forecast
@@ -110,3 +113,34 @@ jobs:
         echo "   1. Проверьте логи выше"
         echo "   2. Исправьте ошибку"
         echo "   3. Перезапустите workflow"
+
+  publish-pages:
+    name: Publish latest Stockan report
+    needs: analyze
+    if: ${{ !cancelled() && needs.analyze.outputs.report_ready == 'success' && github.ref == 'refs/heads/main' && inputs.validate_only != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+    - name: Checkout dashboard
+      uses: actions/checkout@v4
+    - name: Download completed report
+      uses: actions/download-artifact@v5
+      with:
+        name: stockan-forecast
+        path: .pages-input
+    - name: Build public dashboard
+      run: python3 tools/build_pages.py --report .pages-input/latest_results.json --output _site --run-id "${GITHUB_RUN_ID}"
+    - name: Upload Pages artifact
+      uses: actions/upload-pages-artifact@v3
+      with:
+        path: _site
+    - name: Deploy GitHub Pages
+      id: deployment
+      uses: actions/deploy-pages@v4

@@ -1,0 +1,14 @@
+import assert from "node:assert/strict";
+import {allocate,parseBudget} from "../web/allocator.mjs";
+const item=(ticker,price,edge,lot=1)=>({ticker,buy_limit:price,expected_order_return_pct:edge,lot_size:lot});
+const report={trade_fee_bps:5,trade_candidates:[item("A","100.001",0.6,10),item("B","79.50",1.01,10),item("C","6000",1.2)]};
+assert.equal(parseBudget("5 000,123"),500012);
+assert.throws(()=>parseBudget("-1"));
+assert.throws(()=>parseBudget("0,001"));
+const result=allocate(report,500000);
+assert.deepEqual(result.orders.map(x=>[x.item.ticker,x.lots,x.reserve]),[["A",1,100052],["B",3,238620]]);
+assert.equal(result.remaining,161328);
+assert.equal(result.skipped[0].ticker,"C");
+assert.throws(()=>allocate({...report,trade_plan_block:"blocked"},500000));
+assert.equal(allocate(report,1).orders.length,0);
+console.log("Allocator tests passed");
