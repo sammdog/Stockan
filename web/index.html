@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Stockan — рыночный обзор</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <main class="shell">
+    <header class="masthead">
+      <div><h1>Stockan<span>.</span></h1><p>Московская биржа · дневной анализ</p></div>
+      <button id="refresh" class="secondary" type="button" aria-label="Обновить отчёт">↻ <span>Обновить</span></button>
+    </header>
+    <section class="summary" aria-label="Состояние отчёта">
+      <div class="summary-top"><span id="status" class="status" role="status">Загрузка отчёта…</span><a id="run-link" hidden target="_blank" rel="noopener noreferrer">Запуск GitHub ↗</a></div>
+      <div class="summary-grid">
+        <div><small>Дата свечи</small><strong id="signal">—</strong></div>
+        <div><small>Прогнозов</small><strong id="count">—</strong></div>
+        <div><small>Кандидатов</small><strong id="candidate-count">—</strong></div>
+      </div>
+      <p class="muted" id="updated">Время отчёта —</p>
+      <p id="notice" class="notice" hidden></p>
+    </section>
+    <section class="panel">
+      <div class="section-head"><h2>Кандидаты модели</h2><span class="subtle">Лимитные заявки</span></div>
+      <div id="candidates"><p class="muted">Ожидаем данные…</p></div>
+    </section>
+    <section class="panel">
+      <div class="section-head"><h2>Калькулятор лотов</h2><span id="fee" class="subtle"></span></div>
+      <form id="budget-form">
+        <label for="budget">Свободный бюджет, ₽</label>
+        <div class="budget-row"><input id="budget" inputmode="decimal" type="text" placeholder="Например, 5 000" autocomplete="off" disabled><button id="calculate" type="submit" disabled>Рассчитать</button></div>
+      </form>
+      <p class="muted">Сумма обрабатывается только в этом браузере и никуда не отправляется.</p>
+      <div id="allocation" aria-live="polite"></div>
+    </section>
+    <section class="panel">
+      <div class="section-head"><h2>Рейтинг модели</h2><span id="horizon" class="subtle">Историческая медиана</span></div>
+      <p class="muted">Оценка максимального роста закрытия, не вероятность достижения цели.</p>
+      <input id="search" type="search" placeholder="Найти по тикеру" aria-label="Поиск по тикеру" disabled>
+      <div class="ranking-head"><span>Тикер</span><span>Медиана</span></div>
+      <div id="ranking"></div>
+      <button id="more" class="secondary full" type="button" hidden>Показать весь рейтинг</button>
+    </section>
+    <section class="panel meta">
+      <h2>Источники</h2>
+      <dl><div><dt>Brent</dt><dd id="brent">—</dd></div><div><dt>Метаданные лотов</dt><dd id="metadata">—</dd></div><div><dt>Стратегия</dt><dd id="strategy">—</dd></div></dl>
+      <p class="muted">Данные последнего расчёта, а не котировки в реальном времени. Заявки выставляются вручную.</p>
+    </section>
+    <footer><a href="https://github.com/sammdog/Stockan">Исходный код</a> · Stockan</footer>
+  </main>
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>
